@@ -38,7 +38,7 @@
     "prettier-plugin-sort-imports": "^1.8.11",
     "ts-jest": "^29.3.0",
     "ts-node": "^10.9.2",
-    "typescript": "^5.8.3"
+    "typescript": "^6.0.2"
   },
   "dependencies": {
     "https-proxy-agent": "^7.0.6"
