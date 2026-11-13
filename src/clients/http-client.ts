@@ -24,6 +24,13 @@ export type HttpClientRequestOptions = http.RequestOptions &
 
 export type HttpClientFetchOptions = HttpClientRequestOptions
 
+type RawHttpResult = {
+    status: number
+    statusText: string
+    headers: http.IncomingHttpHeaders
+    body: string
+}
+
 export type HttpFetchManyOptions = ClientFetchManyOptions<HttpClientRequestOptions>
 
 export class HttpClient extends BaseClient<HttpClientProxy> implements ClientInterface {
@@ -43,97 +50,128 @@ export class HttpClient extends BaseClient<HttpClientProxy> implements ClientInt
         const failedAttempts: FaliedAttempt[] = []
 
         const attemptRequest = async (currentRetry: number): Promise<HttpResponse> => {
+            let result: RawHttpResult | undefined
+            let errorMessage: string
+
             try {
-                return new Promise((resolve, reject) => {
-                    const url = this.currentProxyUrl ? `${this.currentProxyUrl}${options.url}` : options.url
-                    const urlObject = new URL(url)
+                const url = this.currentProxyUrl ? `${this.currentProxyUrl}${options.url}` : options.url
 
-                    const proxyAgent = this.currentProxy ? new HttpsProxyAgent(this.currentProxy) : undefined
-                    const lib = urlObject.protocol === "http:" ? http : https
+                result = await this.request(url, { ...options, method }, followRedirects, redirectCount)
 
-                    const request = lib.request(
-                        urlObject,
-                        {
-                            ...options,
-                            headers: {
-                                ...options.headers,
-                                "user-agent":
-                                    options.headers?.["user-agent"] ?? this.currentUserAgent ?? defaultUserAgent,
-                            },
-                            agent: proxyAgent,
-                        },
-                        (response) => {
-                            let data = ""
-
-                            if (response.statusCode && !this.isSuccess(response.statusCode)) {
-                                throw new InvalidStatusCodeError(response.statusCode)
-                            }
-
-                            if (
-                                followRedirects &&
-                                [301, 302, 303, 307, 308].includes(response.statusCode!) &&
-                                response.headers.location
-                            ) {
-                                if (redirectCount >= 5) {
-                                    return reject(new Error("Too many redirects"))
-                                }
-
-                                const newUrl = new URL(response.headers.location, urlObject).href
-
-                                return resolve(
-                                    this.fetch({
-                                        ...options,
-                                        url: newUrl,
-                                        redirectCount: redirectCount + 1,
-                                    }),
-                                )
-                            }
-
-                            response.on("data", (chunk) => (data += chunk))
-
-                            response.on("end", () =>
-                                resolve(
-                                    new HttpResponse({
-                                        body: data,
-                                        headers: response.headers,
-                                        status: response.statusCode || 200,
-                                        statusText: response.statusMessage || "ok",
-                                        attempts: currentRetry + 1,
-                                        failedAttempts: failedAttempts,
-                                    }),
-                                ),
-                            )
-                        },
-                    )
-
-                    request.on("error", reject)
-
-                    request.end()
-                })
-            } catch (error: any) {
-                const errorMessage = error instanceof Error ? error.message : "Unknown error"
-                failedAttempts.push({ error: errorMessage, timestamp: new Date() })
-
-                if (currentRetry < maxRetries) {
-                    if (retryDelay !== undefined && retryDelay > 0) {
-                        await delay(retryDelay)
-                    }
-
-                    return await attemptRequest(currentRetry + 1)
+                if (this.isSuccess(result.status)) {
+                    return this.toHttpResponse(result, currentRetry, failedAttempts)
                 }
 
-                return new HttpResponse({
-                    status: error.response?.status || 500,
-                    statusText: error.response?.statusText || "Request Failed",
-                    body: error.response?.data || errorMessage,
-                    headers: error.response?.headers || {},
-                    attempts: currentRetry + 1,
-                    failedAttempts,
-                })
+                errorMessage = new InvalidStatusCodeError(result.status, url).message
+            } catch (error: any) {
+                errorMessage = error instanceof Error ? error.message : "Unknown error"
             }
+
+            failedAttempts.push({ error: errorMessage, timestamp: new Date() })
+
+            if (currentRetry < maxRetries) {
+                if (retryDelay !== undefined && retryDelay > 0) {
+                    await delay(retryDelay)
+                }
+
+                return await attemptRequest(currentRetry + 1)
+            }
+
+            if (result) {
+                return this.toHttpResponse(result, currentRetry, failedAttempts)
+            }
+
+            return new HttpResponse({
+                status: 500,
+                statusText: "Request Failed",
+                body: errorMessage,
+                headers: {},
+                attempts: currentRetry + 1,
+                failedAttempts,
+            })
         }
 
         return await attemptRequest(retries)
+    }
+
+    protected toHttpResponse(result: RawHttpResult, currentRetry: number, failedAttempts: FaliedAttempt[]) {
+        return new HttpResponse({
+            body: result.body,
+            headers: result.headers,
+            status: result.status,
+            statusText: result.statusText,
+            attempts: currentRetry + 1,
+            failedAttempts,
+        })
+    }
+
+    /** Sends one request, following redirects. Resolves for any status code; rejects on network errors. */
+    protected request(
+        url: string,
+        options: Omit<HttpClientRequestOptions, "url">,
+        followRedirects: boolean,
+        redirectCount: number,
+    ): Promise<RawHttpResult> {
+        return new Promise((resolve, reject) => {
+            const urlObject = new URL(url)
+            const proxy = this.currentProxy
+            const proxyAgent = proxy ? new HttpsProxyAgent(proxy) : undefined
+            const lib = urlObject.protocol === "http:" ? http : https
+            const { maxRetries: _maxRetries, retries: _retries, retryDelay: _retryDelay, ...requestOptions } = options
+            const headers = requestOptions.headers as http.OutgoingHttpHeaders | undefined
+
+            const request = lib.request(
+                urlObject,
+                {
+                    ...requestOptions,
+                    headers: {
+                        ...headers,
+                        "user-agent": headers?.["user-agent"] ?? this.currentUserAgent ?? defaultUserAgent,
+                    },
+                    agent: proxyAgent ?? requestOptions.agent,
+                },
+                (response) => {
+                    const status = response.statusCode ?? 0
+                    const location = response.headers.location
+
+                    if (followRedirects && [301, 302, 303, 307, 308].includes(status) && location) {
+                        response.resume()
+
+                        if (redirectCount >= 5) {
+                            return reject(new Error("Too many redirects"))
+                        }
+
+                        const nextUrl = new URL(location, urlObject).href
+                        const nextMethod = status === 303 ? "GET" : options.method
+
+                        return resolve(
+                            this.request(
+                                nextUrl,
+                                { ...options, method: nextMethod },
+                                followRedirects,
+                                redirectCount + 1,
+                            ),
+                        )
+                    }
+
+                    const chunks: Buffer[] = []
+
+                    response.on("data", (chunk: Buffer) => chunks.push(chunk))
+                    response.on("error", reject)
+                    response.on("end", () =>
+                        resolve({
+                            status,
+                            statusText: response.statusMessage ?? "",
+                            headers: response.headers,
+                            body: Buffer.concat(chunks).toString("utf8"),
+                        }),
+                    )
+                },
+            )
+
+            request.on("error", reject)
+            request.end()
+        })
     }
 
     async fetchMany({ requests, concurrency, requestDelay }: HttpFetchManyOptions): Promise<HttpResponse[]> {

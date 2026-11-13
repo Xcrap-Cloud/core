@@ -1,3 +1,5 @@
+import { ProxyAgent, fetch as undiciFetch, RequestInit as UndiciRequestInit } from "undici"
+
 import { ClientFetchManyOptions, ClientInterface, ClientRequestOptions } from "../interfaces"
 import { FaliedAttempt, HttpResponse } from "../http-response"
 import { BaseClient, BaseClientOptions } from "./base-client"
@@ -19,76 +21,106 @@ export type FetchClientFetchOptions = FetchClientRequestOptions
 export type FetchClientFetchManyOptions = ClientFetchManyOptions<FetchClientRequestOptions>
 
 export class FetchClient extends BaseClient<FetchClientProxy> implements ClientInterface {
+    protected readonly proxyAgents = new Map<string, ProxyAgent>()
+
     constructor(options: FetchClientOptions = {}) {
         super(options)
     }
 
-    fetch({
+    async fetch({
         maxRetries = 0,
         retries = 0,
         retryDelay,
         method = "GET",
-        ...options
+        url,
+        ...init
     }: FetchClientRequestOptions): Promise<HttpResponse> {
         const failedAttempts: FaliedAttempt[] = []
 
         const attemptRequest = async (currentRetry: number): Promise<HttpResponse> => {
+            let response: HttpResponse | undefined
+            let errorMessage: string
+
             try {
-                const url = this.currentProxyUrl ? `${this.currentProxyUrl}${options.url}` : options.url
+                const fullUrl = this.currentProxyUrl ? `${this.currentProxyUrl}${url}` : url
+                const headers = new Headers(init.headers as ConstructorParameters<typeof Headers>[0])
 
-                const response = await fetch(url, {
-                    ...options,
-                    method: method,
-                    headers: {
-                        ...options.headers,
-                        "User-Agent":
-                            (options.headers as any)?.["User-Agent"] ?? this.currentUserAgent ?? defaultUserAgent,
-                    },
-                })
-
-                if (!this.isSuccess(response.status)) {
-                    throw new InvalidStatusCodeError(response.status)
+                if (!headers.has("user-agent")) {
+                    headers.set("user-agent", this.currentUserAgent ?? defaultUserAgent)
                 }
 
-                // Convert Headers to Record<string, string>
-                const headers: Record<string, string> = {}
-                response.headers.forEach((value, key) => {
-                    headers[key] = value
+                const raw = await this.send(fullUrl, { ...init, method, headers })
+
+                response = new HttpResponse({
+                    status: raw.status,
+                    statusText: raw.statusText,
+                    headers: Object.fromEntries(raw.headers.entries()),
+                    body: await raw.text(),
+                    attempts: currentRetry + 1,
+                    failedAttempts,
                 })
 
-                return new HttpResponse({
-                    status: response.status,
-                    statusText: response.statusText,
-                    headers: headers,
-                    body: await response.text(),
-                    attempts: currentRetry + 1,
-                    failedAttempts: failedAttempts,
-                })
+                if (response.isSuccess()) {
+                    return response
+                }
+
+                errorMessage = new InvalidStatusCodeError(raw.status, fullUrl).message
             } catch (error: any) {
-                const errorMessage = error instanceof Error ? error.message : "Unknown error"
+                errorMessage = error instanceof Error ? error.message : "Unknown error"
+            }
 
-                failedAttempts.push({ error: errorMessage, timestamp: new Date() })
+            failedAttempts.push({ error: errorMessage, timestamp: new Date() })
 
-                if (currentRetry < maxRetries) {
-                    if (retryDelay !== undefined && retryDelay > 0) {
-                        await delay(retryDelay)
-                    }
-
-                    return await attemptRequest(currentRetry + 1)
+            if (currentRetry < maxRetries) {
+                if (retryDelay !== undefined && retryDelay > 0) {
+                    await delay(retryDelay)
                 }
 
-                return new HttpResponse({
-                    status: error.response?.status || 500,
-                    statusText: error.response?.statusText || "Request Failed",
-                    body: error.response?.data || errorMessage,
-                    headers: error.response?.headers || {},
-                    attempts: currentRetry + 1,
-                    failedAttempts: failedAttempts,
-                })
+                return await attemptRequest(currentRetry + 1)
             }
+
+            if (response) {
+                return response
+            }
+
+            return new HttpResponse({
+                status: 500,
+                statusText: "Request Failed",
+                body: errorMessage,
+                headers: {},
+                attempts: currentRetry + 1,
+                failedAttempts,
+            })
         }
 
-        return attemptRequest(retries)
+        return await attemptRequest(retries)
+    }
+
+    protected getProxyAgent(proxy: string): ProxyAgent {
+        let agent = this.proxyAgents.get(proxy)
+
+        if (!agent) {
+            agent = new ProxyAgent(proxy)
+            this.proxyAgents.set(proxy, agent)
+        }
+
+        return agent
+    }
+
+    /** Native `fetch`, or undici's `fetch` through a `ProxyAgent` when a proxy is configured. */
+    protected async send(url: string, init: RequestInit): Promise<Response> {
+        const proxy = this.currentProxy
+
+        if (!proxy) {
+            return await fetch(url, init)
+        }
+
+        const response = await undiciFetch(url, {
+            ...(init as UndiciRequestInit),
+            dispatcher: this.getProxyAgent(proxy),
+        })
+
+        return response as unknown as Response
     }
 
     async fetchMany({ requests, concurrency, requestDelay }: FetchClientFetchManyOptions): Promise<HttpResponse[]> {

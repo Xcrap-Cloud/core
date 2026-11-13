@@ -64,20 +64,21 @@ export class HttpResponse {
     }
 
     asJsonParser(ignoreHeader: boolean = false): JsonParser {
-        const contentType = this.getHeader("content-type") || ""
-        const isJsonHeader = contentType.includes("application/json")
-
-        if (!ignoreHeader && !isJsonHeader && typeof this.body !== "object") {
-            try {
-                const validJson = JSON.parse(this.text)
-                const validJsonString = JSON.stringify(validJson)
-                return new JsonParser(validJsonString)
-            } catch (e) {
-                throw new InvalidJsonBody("Response body is not valid JSON")
-            }
+        if (this.body !== null && typeof this.body === "object") {
+            return new JsonParser(JSON.stringify(this.body))
         }
 
-        return new JsonParser(this.body)
+        try {
+            return new JsonParser(this.text)
+        } catch {
+            const contentType = this.getHeader("content-type") || ""
+            const detail =
+                ignoreHeader || contentType.includes("application/json")
+                    ? ""
+                    : ` (content-type: ${contentType || "none"})`
+
+            throw new InvalidJsonBody(`Response body is not valid JSON${detail}`)
+        }
     }
 
     asMarkdownParser(ignoreHeader: boolean = false): MarkdownParser {
@@ -88,18 +89,18 @@ export class HttpResponse {
             throw new InvalidMarkdownBody("Response body is not valid Markdown")
         }
 
-        return new MarkdownParser(this.body)
+        return new MarkdownParser(this.text)
     }
 
     asHtmlParser(ignoreHeader: boolean = false): HtmlParser {
         const contentType = this.getHeader("content-type") || ""
-        const isHtmlHeader = !contentType.includes("text/html")
+        const isHtmlHeader = contentType.includes("text/html")
 
         if (!ignoreHeader && !isHtmlHeader && typeof this.body !== "string") {
             throw new InvalidHtmlBody("Response body is not valid HTML")
         }
 
-        return new HtmlParser(this.body)
+        return new HtmlParser(this.text)
     }
 
     asParser<T>(constructor: new (body: any) => T): T {
